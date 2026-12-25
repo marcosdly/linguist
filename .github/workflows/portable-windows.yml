@@ -15,6 +15,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Preserve source sample bytes on checkout
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -70,6 +72,25 @@ jobs:
           gem install ./linguist-local.gem --no-document
           gem list
           ridk exec pacman -Q
+          # Mirror upstream's Rake :samples/:build_gem data-generation tasks, using
+          # the newly compiled tokenizer from the installed bootstrap gem.
+          $generator = @'
+          require 'linguist/samples'
+          require 'pp'
+          require 'yaml'
+          require 'rubygems'
+          spec = Gem::Specification.find_by_name('github-linguist')
+          data = Linguist::Samples.data
+          abort 'Classifier data missing languages' unless data.fetch('samples').size > 100
+          dest = File.join(spec.full_gem_path, 'lib/linguist')
+          File.write(File.join(dest, 'samples_data.rb'), "# frozen_string_literal: true\nDATA = #{PP.pp(data, +'')}")
+          languages = YAML.load_file('lib/linguist/languages.yml')
+          File.write(File.join(dest, 'languages_data.rb'), "# frozen_string_literal: true\nDATA = #{PP.pp(languages, +'')}")
+          puts "Generated classifier data from #{data['samples'].size} languages"
+          '@
+          $genpath = Join-Path $env:RUNNER_TEMP 'generate-linguist-data.rb'
+          Set-Content -LiteralPath $genpath -Value $generator -Encoding utf8
+          ruby -Ilib $genpath
           ruby -rrubygems -e "require 'linguist'; require 'rugged'; require 'charlock_holmes'; puts Linguist::VERSION"
           $env:PORTABLE_RUBY_ROOT = $rubyRoot
           $env:PORTABLE_UCRT_BIN = Join-Path $env:RI_DEVKIT 'ucrt64\bin'
