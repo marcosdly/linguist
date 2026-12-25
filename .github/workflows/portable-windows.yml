@@ -42,12 +42,34 @@ jobs:
           $env:GEM_HOME = (& $ruby -rrubygems -e 'puts Gem.default_dir').Trim()
           $env:GEM_PATH = $env:GEM_HOME
           $env:MAKEFLAGS = '-j2'
+          # MSYS2 ICU uses Windows import names icuin/icudt, not the Unix names
+          # hard-coded by the upstream charlock_holmes extension. Repackage the
+          # published gem with that platform-only linker-name adjustment.
+          Push-Location $env:RUNNER_TEMP
+          try {
+            gem fetch charlock_holmes -v 0.7.9
+            $originalGem = Join-Path $env:RUNNER_TEMP 'charlock_holmes-0.7.9.gem'
+            gem unpack $originalGem
+            Push-Location (Join-Path $env:RUNNER_TEMP 'charlock_holmes-0.7.9')
+            try {
+              $extconf = 'ext/charlock_holmes/extconf.rb'
+              $source = Get-Content -LiteralPath $extconf -Raw
+              if (-not $source.Contains("have_library 'icui18n'") -or -not $source.Contains("have_library 'icudata'")) { throw 'Unexpected charlock_holmes extension source' }
+              $source = $source.Replace("have_library 'icui18n'","have_library 'icuin'").Replace("have_library 'icudata'","have_library 'icudt'")
+              Set-Content -LiteralPath $extconf -Value $source -Encoding utf8
+              & $ruby -rrubygems/package -e 'puts Gem::Package.new(ARGV[0]).spec.to_ruby' $originalGem | Set-Content charlock_holmes.gemspec -Encoding utf8
+              gem build charlock_holmes.gemspec --output ../charlock-windows.gem
+            } finally { Pop-Location }
+            try { gem install ./charlock-windows.gem --no-document }
+            catch { Get-ChildItem $env:GEM_HOME -Filter mkmf.log -Recurse | ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 100 }; throw }
+          } finally { Pop-Location }
           gem build github-linguist.gemspec --output linguist-local.gem
           gem install ./linguist-local.gem --no-document
           gem list
           ridk exec pacman -Q
           ruby -rrubygems -e "require 'linguist'; require 'rugged'; require 'charlock_holmes'; puts Linguist::VERSION"
           $env:PORTABLE_RUBY_ROOT = $rubyRoot
+          $env:PORTABLE_UCRT_BIN = Join-Path $env:RI_DEVKIT 'ucrt64\bin'
           $env:PORTABLE_OUTPUT = Join-Path $env:RUNNER_TEMP 'linguist-portable'
           New-Item -ItemType Directory -Path $env:PORTABLE_OUTPUT -Force | Out-Null
           $launcher = @'
@@ -139,9 +161,9 @@ jobs:
           import os, re, shutil, subprocess, pathlib, zipfile
           root=pathlib.Path(os.environ["PORTABLE_RUBY_ROOT"])
           out=pathlib.Path(os.environ["PORTABLE_OUTPUT"])
-          obj=shutil.which("objdump.exe")
-          if not obj: raise RuntimeError("objdump missing from UCRT64 toolchain PATH")
-          ucrt=pathlib.Path(obj).parent
+          ucrt=pathlib.Path(os.environ["PORTABLE_UCRT_BIN"])
+          obj=str(ucrt/"objdump.exe")
+          if not pathlib.Path(obj).is_file(): raise RuntimeError("objdump missing from RubyInstaller UCRT64 toolchain")
           print("Ruby runtime:", root, "toolchain:", ucrt)
           files={}
           def add(p, name):
@@ -248,7 +270,7 @@ jobs:
 
           CI tested version, individual file and committed repository classification, and working-directory behavior with PATH restricted to Windows system directories. SHA-256: $hash. Size: $size bytes. This is an unsigned community build, not an official GitHub release.
 
-          Third-party license notices are attached separately and embedded. Sources: https://github.com/github-linguist/linguist, https://github.com/oneclick/rubyinstaller2, https://github.com/brianmario/charlock_holmes, https://github.com/libgit2/rugged, https://github.com/libgit2/libgit2, https://github.com/msys2/MINGW-packages, https://github.com/unicode-org/icu. See the workflow log for build versions.
+          Third-party license notices are attached separately and embedded. The build applies a Windows ICU import-library naming fix to charlock_holmes 0.7.9; the exact patch is in the workflow. Sources: https://github.com/github-linguist/linguist, https://github.com/oneclick/rubyinstaller2, https://github.com/brianmario/charlock_holmes, https://github.com/libgit2/rugged, https://github.com/libgit2/libgit2, https://github.com/msys2/MINGW-packages, https://github.com/unicode-org/icu. See the workflow log for build versions.
           "@
           $notesPath = Join-Path $env:PORTABLE_OUTPUT 'release-notes.md'
           Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
