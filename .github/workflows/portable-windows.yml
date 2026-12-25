@@ -154,20 +154,24 @@ jobs:
               bin := filepath.Join(root, "ruby", "bin")
               ruby := filepath.Join(bin, "ruby.exe")
               cli := filepath.Join(root, "github-linguist")
+              builtin := filepath.Join(bin, "ruby_builtin_dlls")
+              gemDirs, err := filepath.Glob(filepath.Join(root,"ruby","lib","ruby","gems","*","specifications"))
+              if err != nil || len(gemDirs) != 1 { return 1, fmt.Errorf("embedded Gem home unavailable") }
+              gemHome := filepath.Dir(gemDirs[0])
               command := exec.Command(ruby, append([]string{cli}, os.Args[1:]...)...)
               command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
               // Preserve the caller's working directory, not the temporary folder.
               env := []string{}
               for _, item := range os.Environ() {
                   key := strings.ToUpper(strings.SplitN(item, "=", 2)[0])
-                  if key == "PATH" || key == "GEM_HOME" || key == "GEM_PATH" || key == "RUBYOPT" || key == "RUBYLIB" || key == "TEMP" || key == "TMP" || key == "TMPDIR" || strings.HasPrefix(key, "BUNDLE_") {
+                  if key == "PATH" || key == "GEM_HOME" || key == "GEM_PATH" || key == "RUBYOPT" || key == "RUBYLIB" || key == "TEMP" || key == "TMP" || key == "TMPDIR" || key == "RUBY_DLL_PATH" || key == "RI_DEVKIT" || strings.HasPrefix(key, "MSYSTEM") || strings.HasPrefix(key, "MINGW_") || strings.HasPrefix(key, "BUNDLE_") {
                       continue
                   }
                   env = append(env, item)
               }
               win := os.Getenv("SystemRoot")
               if win == "" { win = "C:\\Windows" }
-              command.Env = append(env, "PATH="+bin+";"+filepath.Join(win,"System32")+";"+win, "TEMP="+root, "TMP="+root, "TMPDIR="+root)
+              command.Env = append(env, "PATH="+bin+";"+builtin+";"+filepath.Join(win,"System32")+";"+win, "TEMP="+root, "TMP="+root, "TMPDIR="+root, "GEM_HOME="+gemHome, "GEM_PATH="+gemHome, "RUBY_DLL_PATH="+bin+";"+builtin)
               if err = command.Run(); err != nil {
                   if exit, ok := err.(*exec.ExitError); ok { return exit.ExitCode(), nil }
                   return 1, err
@@ -195,7 +199,11 @@ jobs:
           def add(p, name):
               if p.is_file(): files[name.replace("\\","/")]=p
           add(root/"bin"/"ruby.exe","ruby/bin/ruby.exe")
-          for p in (root/"bin").glob("*.dll"): add(p,"ruby/bin/"+p.name)
+          # RubyInstaller uses a private side-by-side DLL assembly. The manifest
+          # and its original directory structure must be included, not flattened.
+          for p in (root/"bin").rglob("*"):
+              if p.is_file() and p.suffix.lower() in (".dll",".manifest"):
+                  add(p,"ruby/"+str(p.relative_to(root)))
           for p in (root/"lib"/"ruby").rglob("*"):
               if not p.is_file(): continue
               rel=p.relative_to(root)
@@ -208,7 +216,8 @@ jobs:
               add(p,"ruby/"+str(rel))
           # Preserve runtime DLL imports, including those referenced by native Ruby extensions.
           dlls={p.name.lower():p for p in ucrt.glob("*.dll")}
-          dlls.update({p.name.lower():p for p in (root/"bin").glob("*.dll")})
+          dlls.update({p.name.lower():p for p in (root/"bin").rglob("*.dll")})
+          included_dlls={p.name.lower() for name,p in files.items() if name.startswith("ruby/bin/") and p.suffix.lower()==".dll"}
           queue=[p for name,p in files.items() if p.suffix.lower() in (".dll",".exe",".so")]
           scanned=set()
           while queue:
@@ -218,8 +227,9 @@ jobs:
               detail=subprocess.run([obj,"-p",str(p)],capture_output=True,text=True,errors="replace",check=True).stdout
               for name in re.findall(r"DLL Name:\s*(\S+)",detail,re.I):
                   d=dlls.get(name.lower())
-                  if d and "ruby/bin/"+d.name not in files:
-                      add(d,"ruby/bin/"+d.name); queue.append(d)
+                  if d and d.name.lower() not in included_dlls:
+                      add(d,"ruby/bin/"+d.name); included_dlls.add(d.name.lower()); queue.append(d)
+          print("Runtime DLL locations:", sorted(name for name in files if name.startswith("ruby/bin/") and name.lower().endswith((".dll",".manifest"))))
           # Keep license texts both in the executable and in a separate readable archive.
           for folder in [root/"share"/"licenses",root/"share"/"doc",ucrt.parent/"share"/"licenses"]:
               if folder.exists():
@@ -276,6 +286,9 @@ jobs:
             finally { Pop-Location }
             if (Get-ChildItem -LiteralPath $env:PORTABLE_OUTPUT -Directory -Force -Filter '.github-linguist-*') { throw 'Temporary runtime directory was not cleaned up' }
             Write-Host 'Clean-PATH portable smoke tests passed; runtime cleaned up'
+          } catch {
+            Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-3)} -ErrorAction SilentlyContinue | Where-Object ProviderName -eq 'SideBySide' | Select-Object -First 5 TimeCreated,Message | Format-List
+            throw
           } finally {
             $env:PATH = $oldPath
             $env:GEM_HOME = $oldHome
@@ -301,6 +314,16 @@ jobs:
           "@
           $notesPath = Join-Path $env:PORTABLE_OUTPUT 'release-notes.md'
           Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: portable-build-diagnostics
+          path: |
+            ${{ runner.temp }}/linguist-portable/payload.zip
+            ${{ runner.temp }}/linguist-portable/main.go
+            ${{ runner.temp }}/linguist-portable/THIRD-PARTY-NOTICES.zip
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Publish custom release
         shell: pwsh
         env:
