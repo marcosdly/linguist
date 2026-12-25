@@ -56,6 +56,9 @@ jobs:
               $source = Get-Content -LiteralPath $extconf -Raw
               if (-not $source.Contains("have_library 'icui18n'") -or -not $source.Contains("have_library 'icudata'")) { throw 'Unexpected charlock_holmes extension source' }
               $source = $source.Replace("have_library 'icui18n'","have_library 'icuin'").Replace("have_library 'icudata'","have_library 'icudt'")
+              # mkmf's C++ compile probe uses gcc defaults, but RubyInstaller's CXXFLAGS
+              # may select C++11. ICU 79 headers need modern C++ in the actual C++ compile.
+              $source = $source.Replace("create_makefile 'charlock_holmes/charlock_holmes'", '$CXXFLAGS << " -std=c++20"' + [Environment]::NewLine + "create_makefile 'charlock_holmes/charlock_holmes'")
               Set-Content -LiteralPath $extconf -Value $source -Encoding utf8
               & $ruby -rrubygems/package -e 'puts Gem::Package.new(ARGV[0]).spec.to_ruby' $originalGem | Set-Content charlock_holmes.gemspec -Encoding utf8
               gem build charlock_holmes.gemspec --output ../charlock-windows.gem
@@ -121,9 +124,11 @@ jobs:
           }
 
           func run() (int, error) {
-              root, err := os.MkdirTemp("", "github-linguist-")
+              exePath, err := os.Executable()
               if err != nil { return 1, err }
-              defer os.RemoveAll(root)
+              root, err := os.MkdirTemp(filepath.Dir(exePath), ".github-linguist-")
+              if err != nil { return 1, err }
+              defer func() { if err := os.RemoveAll(root); err != nil { fmt.Fprintln(os.Stderr, "github-linguist temporary cleanup:", err) } }()
               if err = unpack(root); err != nil { return 1, err }
               bin := filepath.Join(root, "ruby", "bin")
               ruby := filepath.Join(bin, "ruby.exe")
@@ -134,14 +139,14 @@ jobs:
               env := []string{}
               for _, item := range os.Environ() {
                   key := strings.ToUpper(strings.SplitN(item, "=", 2)[0])
-                  if key == "PATH" || key == "GEM_HOME" || key == "GEM_PATH" || key == "RUBYOPT" || key == "RUBYLIB" || strings.HasPrefix(key, "BUNDLE_") {
+                  if key == "PATH" || key == "GEM_HOME" || key == "GEM_PATH" || key == "RUBYOPT" || key == "RUBYLIB" || key == "TEMP" || key == "TMP" || key == "TMPDIR" || strings.HasPrefix(key, "BUNDLE_") {
                       continue
                   }
                   env = append(env, item)
               }
               win := os.Getenv("SystemRoot")
               if win == "" { win = "C:\\Windows" }
-              command.Env = append(env, "PATH="+bin+";"+filepath.Join(win,"System32")+";"+win)
+              command.Env = append(env, "PATH="+bin+";"+filepath.Join(win,"System32")+";"+win, "TEMP="+root, "TMP="+root, "TMPDIR="+root)
               if err = command.Run(); err != nil {
                   if exit, ok := err.(*exec.ExitError); ok { return exit.ExitCode(), nil }
                   return 1, err
@@ -248,7 +253,8 @@ jobs:
             Push-Location $fixture
             try { $defaultResult = (& $exe --json | Out-String | ConvertFrom-Json); if (-not $defaultResult.Python) { throw 'Default cwd was not preserved' } }
             finally { Pop-Location }
-            Write-Host 'Clean-PATH portable smoke tests passed'
+            if (Get-ChildItem -LiteralPath $env:PORTABLE_OUTPUT -Directory -Force -Filter '.github-linguist-*') { throw 'Temporary runtime directory was not cleaned up' }
+            Write-Host 'Clean-PATH portable smoke tests passed; runtime cleaned up'
           } finally {
             $env:PATH = $oldPath
             $env:GEM_HOME = $oldHome
@@ -264,13 +270,13 @@ jobs:
           $notes = @"
           Unofficial portable GitHub Linguist $version (Windows x64), built from this fork's source on GitHub-hosted runners.
 
-          Download github-linguist-win-x64.exe, rename to github-linguist.exe if desired, then run it from PowerShell or cmd. Examples: github-linguist.exe . --json --breakdown, github-linguist.exe path\file.py --json.
+          Download github-linguist-win-x64.exe into any writable folder; from PowerShell in that folder, run .\github-linguist-win-x64.exe . --json --breakdown or .\github-linguist-win-x64.exe path\file.py --json.
 
-          The single executable embeds a compressed Ruby runtime, Linguist, dependent gems and native libraries. It extracts to a unique temporary directory while running, then removes it; no installation, PATH edit, external Ruby, Git executable, MSYS2 or Internet connection required for local analysis. Git repository mode reads committed revisions as upstream Linguist does.
+          The single executable embeds a compressed Ruby runtime, Linguist, dependent gems and native libraries. It extracts to a unique temporary subdirectory alongside the executable while running, then removes it on normal exit (forced termination can leave that directory behind); no installation, PATH edit, external Ruby, Git executable, MSYS2 or Internet connection required for local analysis. Git repository mode reads committed revisions as upstream Linguist does.
 
           CI tested version, individual file and committed repository classification, and working-directory behavior with PATH restricted to Windows system directories. SHA-256: $hash. Size: $size bytes. This is an unsigned community build, not an official GitHub release.
 
-          Third-party license notices are attached separately and embedded. The build applies a Windows ICU import-library naming fix to charlock_holmes 0.7.9; the exact patch is in the workflow. Sources: https://github.com/github-linguist/linguist, https://github.com/oneclick/rubyinstaller2, https://github.com/brianmario/charlock_holmes, https://github.com/libgit2/rugged, https://github.com/libgit2/libgit2, https://github.com/msys2/MINGW-packages, https://github.com/unicode-org/icu. See the workflow log for build versions.
+          Third-party license notices are attached separately and embedded. The build applies a Windows ICU import-library naming and C++20 compile fix to charlock_holmes 0.7.9; the exact patch is in the workflow. Sources: https://github.com/github-linguist/linguist, https://github.com/oneclick/rubyinstaller2, https://github.com/brianmario/charlock_holmes, https://github.com/libgit2/rugged, https://github.com/libgit2/libgit2, https://github.com/msys2/MINGW-packages, https://github.com/unicode-org/icu. See the workflow log for build versions.
           "@
           $notesPath = Join-Path $env:PORTABLE_OUTPUT 'release-notes.md'
           Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
