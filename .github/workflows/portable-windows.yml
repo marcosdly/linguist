@@ -81,12 +81,12 @@ jobs:
           require 'rubygems'
           spec = Gem::Specification.find_by_name('github-linguist')
           data = Linguist::Samples.data
-          abort 'Classifier data missing languages' unless data.fetch('samples').size > 100
+          abort 'Classifier data missing languages' unless data.fetch('centroids').size > 100
           dest = File.join(spec.full_gem_path, 'lib/linguist')
           File.write(File.join(dest, 'samples_data.rb'), "# frozen_string_literal: true\nDATA = #{PP.pp(data, +'')}")
           languages = YAML.load_file('lib/linguist/languages.yml')
           File.write(File.join(dest, 'languages_data.rb'), "# frozen_string_literal: true\nDATA = #{PP.pp(languages, +'')}")
-          puts "Generated classifier data from #{data['samples'].size} languages"
+          puts "Generated classifier data from #{data['centroids'].size} languages"
           '@
           $genpath = Join-Path $env:RUNNER_TEMP 'generate-linguist-data.rb'
           Set-Content -LiteralPath $genpath -Value $generator -Encoding utf8
