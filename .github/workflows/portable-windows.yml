@@ -68,6 +68,29 @@ jobs:
             try { gem install ./charlock-windows.gem --no-document }
             catch { Get-ChildItem $env:GEM_HOME -Filter mkmf.log -Recurse | ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 100 }; throw }
           } finally { Pop-Location }
+          # Rugged 1.9.8 shuts down libgit2 through a Ruby GC free hook. The GC
+          # can free that global hook before live repositories/blobs; subsequent
+          # object finalizers then enter destroyed libgit2 critical sections.
+          # This short-lived CLI owns the library for its process lifetime.
+          # Leave global teardown to the OS, while retaining normal Ruby
+          # finalization, output flushing, exceptions and exit status.
+          Push-Location $env:RUNNER_TEMP
+          try {
+            gem fetch rugged -v 1.9.8 --platform ruby
+            $ruggedGem = Join-Path $env:RUNNER_TEMP 'rugged-1.9.8.gem'
+            gem unpack $ruggedGem
+            Push-Location (Join-Path $env:RUNNER_TEMP 'rugged-1.9.8')
+            try {
+              $ruggedC = 'ext/rugged/rugged.c'
+              $source = Get-Content -LiteralPath $ruggedC -Raw
+              if ([regex]::Matches($source, 'git_libgit2_shutdown\(\);').Count -ne 1) { throw 'Unexpected Rugged shutdown hook' }
+              $source = $source.Replace('git_libgit2_shutdown();','/* Portable CLI: keep libgit2 initialized until process exit. */')
+              Set-Content -LiteralPath $ruggedC -Value $source -Encoding utf8
+              & $ruby -rrubygems/package -e 'puts Gem::Package.new(ARGV[0]).spec.to_ruby' $ruggedGem | Set-Content rugged.gemspec -Encoding utf8
+              gem build rugged.gemspec --output ../rugged-portable.gem
+            } finally { Pop-Location }
+            gem install ./rugged-portable.gem --no-document
+          } finally { Pop-Location }
           gem build github-linguist.gemspec --output linguist-local.gem
           gem install ./linguist-local.gem --no-document
           gem list
@@ -276,13 +299,36 @@ jobs:
           $env:GEM_HOME = 'Z:\nonexistent'
           $env:GEM_PATH = 'Z:\nonexistent'
           try {
-            & $exe --version
-            $fileResult = (& $exe (Join-Path $fixture 'main.py') --json | Out-String | ConvertFrom-Json)
+            function Invoke-Portable([int]$expectedExit, [string[]]$arguments) {
+              $stderr = Join-Path $env:PORTABLE_OUTPUT 'smoke-stderr.txt'
+              $PSNativeCommandUseErrorActionPreference = $false
+              $stdout = & $exe @arguments 2> $stderr | Out-String
+              $code = $LASTEXITCODE
+              $errors = Get-Content -LiteralPath $stderr -Raw
+              if ($code -ne $expectedExit -or $errors) {
+                throw "Command [$arguments] returned $code (expected $expectedExit); stderr: $errors; stdout: $stdout"
+              }
+              if ($stdout -match '\[BUG\]|Segmentation fault') { throw "Native crash in output: $stdout" }
+              Write-Host "Verified exit $code, empty stderr: $arguments"
+              return $stdout
+            }
+            $v = Invoke-Portable 0 @('--version')
+            if ($v -notmatch [regex]::Escape($version)) { throw "Unexpected version: $v" }
+            $null = Invoke-Portable 0 @('--help')
+            $fileResult = (Invoke-Portable 0 @((Join-Path $fixture 'main.py'), '--json') | ConvertFrom-Json)
             if ($fileResult.PSObject.Properties.Value.language -ne 'Python') { throw "File language misdetected" }
-            $repoResult = (& $exe $fixture --json --breakdown | Out-String | ConvertFrom-Json)
+            $repoResult = (Invoke-Portable 0 @($fixture, '--json', '--breakdown') | ConvertFrom-Json)
             if (-not $repoResult.Python -or -not $repoResult.Ruby) { throw "Repository classification incomplete" }
+            $plain = Invoke-Portable 0 @($fixture, '--breakdown', '--strategies')
+            if ($plain -notmatch 'Python' -or $plain -notmatch 'Ruby') { throw 'Text breakdown incomplete' }
+            $outside = Join-Path $env:PORTABLE_OUTPUT 'standalone.py'
+            Set-Content -LiteralPath $outside -Value 'print("outside git")' -Encoding utf8
+            $standaloneResult = (Invoke-Portable 0 @($outside, '--json') | ConvertFrom-Json)
+            if ($standaloneResult.PSObject.Properties.Value.language -ne 'Python') { throw 'Standalone classification failed' }
+            $bad = Invoke-Portable 1 @($fixture, '--rev', 'missing-revision-for-test')
+            if ($bad -notmatch 'invalid revision') { throw 'Expected invalid revision diagnostic' }
             Push-Location $fixture
-            try { $defaultResult = (& $exe --json | Out-String | ConvertFrom-Json); if (-not $defaultResult.Python) { throw 'Default cwd was not preserved' } }
+            try { $defaultResult = (Invoke-Portable 0 @('--json') | ConvertFrom-Json); if (-not $defaultResult.Python) { throw 'Default cwd was not preserved' } }
             finally { Pop-Location }
             if (Get-ChildItem -LiteralPath $env:PORTABLE_OUTPUT -Directory -Force -Filter '.github-linguist-*') { throw 'Temporary runtime directory was not cleaned up' }
             Write-Host 'Clean-PATH portable smoke tests passed; runtime cleaned up'
@@ -308,9 +354,9 @@ jobs:
 
           The single executable embeds a compressed Ruby runtime, Linguist, dependent gems and native libraries. It extracts to a unique temporary subdirectory alongside the executable while running, then removes it on normal exit (forced termination can leave that directory behind); no installation, PATH edit, external Ruby, Git executable, MSYS2 or Internet connection required for local analysis. Git repository mode reads committed revisions as upstream Linguist does.
 
-          CI tested version, individual file and committed repository classification, and working-directory behavior with PATH restricted to Windows system directories. SHA-256: $hash. Size: $size bytes. This is an unsigned community build, not an official GitHub release.
+          CI requires correct output, clean standard error and exact exit status for version, help, file, repository, strategies, standalone file, invalid revision and default working directory with PATH restricted to Windows system directories. SHA-256: $hash. Size: $size bytes. This is an unsigned community build, not an official GitHub release.
 
-          Third-party license notices are attached separately and embedded. The build applies a Windows ICU import-library naming and C++20 compile fix to charlock_holmes 0.7.9; the exact patch is in the workflow. Sources: https://github.com/github-linguist/linguist, https://github.com/oneclick/rubyinstaller2, https://github.com/brianmario/charlock_holmes, https://github.com/libgit2/rugged, https://github.com/libgit2/libgit2, https://github.com/msys2/MINGW-packages, https://github.com/unicode-org/icu. See the workflow log for build versions.
+          Third-party license notices are attached separately and embedded. The build applies a Windows ICU import-library naming and C++20 compile fix to charlock_holmes 0.7.9; and a process-lifetime libgit2 initialization fix to Rugged 1.9.8 to avoid finalization-order crashes; exact patches are in the workflow. Sources: https://github.com/github-linguist/linguist, https://github.com/oneclick/rubyinstaller2, https://github.com/brianmario/charlock_holmes, https://github.com/libgit2/rugged, https://github.com/libgit2/libgit2, https://github.com/msys2/MINGW-packages, https://github.com/unicode-org/icu. See the workflow log for build versions.
           "@
           $notesPath = Join-Path $env:PORTABLE_OUTPUT 'release-notes.md'
           Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
@@ -333,5 +379,5 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $version = (Get-Content lib/linguist/VERSION -Raw).Trim()
           $dir = Join-Path $env:RUNNER_TEMP 'linguist-portable'
-          $tag = "portable-v$version-win-x64"
-          gh release create $tag (Join-Path $dir 'github-linguist-win-x64.exe') (Join-Path $dir 'SHA256SUMS.txt') (Join-Path $dir 'THIRD-PARTY-NOTICES.zip') --target $env:GITHUB_SHA --title "GitHub Linguist $version - Portable Windows x64" --notes-file (Join-Path $dir 'release-notes.md')
+          $tag = "portable-v$version-win-x64-r2"
+          gh release create $tag (Join-Path $dir 'github-linguist-win-x64.exe') (Join-Path $dir 'SHA256SUMS.txt') (Join-Path $dir 'THIRD-PARTY-NOTICES.zip') --target $env:GITHUB_SHA --title "GitHub Linguist $version - Portable Windows x64 (revision 2)" --latest --notes-file (Join-Path $dir 'release-notes.md')
